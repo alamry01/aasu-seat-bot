@@ -238,8 +238,7 @@ def poll_loop():
                 log.info("Snapshot: %d sections", len(new_state))
                 full = sum(1 for s in new_state.values() if s["seats"] == 0)
                 send_admin(f"✅ <b>AASU Seat Monitor is live</b>\n👀 {len(new_state)} sections "
-                           f"({full} full) · checking every {POLL_INTERVAL}s\n"
-                           f"👥 {len(subs)} subscriber(s)")
+                           f"({full} full) · checking every {POLL_INTERVAL}s")
                 first = False
             else:
                 notify_changes(state, new_state)
@@ -290,12 +289,9 @@ def handle(chat_id: str, text: str):
 
     if cmd == "/start":
         with lock:
-            new = chat_id not in subs
             subs.setdefault(chat_id, {})
             save_subs()
         send(chat_id, HELP)
-        if new and chat_id != ADMIN_CHAT_ID:
-            send_admin(f"👤 New subscriber · total {len(subs)}")
 
     elif cmd == "/stop":
         with lock:
@@ -338,10 +334,10 @@ def handle(chat_id: str, text: str):
         if chat_id != ADMIN_CHAT_ID:
             return send(chat_id, HELP)
         with lock:
-            n_subs, n_sec = len(subs), len(state)
+            n_sec = len(state)
         send(chat_id, f"🩺 <b>Status</b>\nLast OK poll: {health['last_ok']}\n"
                       f"Session expired: {health['expired']}\nPolls: {health['polls']} · "
-                      f"errors: {health['errors']}\nSections: {n_sec} · subscribers: {n_subs}")
+                      f"errors: {health['errors']}\nSections: {n_sec}")
     else:
         send(chat_id, HELP)
 
@@ -368,7 +364,7 @@ def main():
     if not BOT_TOKEN:
         raise SystemExit("Set TELEGRAM_BOT_TOKEN")
     load_subs()
-    log.info("Starting. Admin=%s, subscribers=%d, interval=%ss", ADMIN_CHAT_ID, len(subs), POLL_INTERVAL)
+    log.info("Starting. interval=%ss", POLL_INTERVAL)
     threading.Thread(target=telegram_loop, daemon=True).start()
     poll_loop()
 
