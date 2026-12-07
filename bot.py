@@ -30,7 +30,6 @@ from bs4 import BeautifulSoup
 
 # ─────────────────────────── config ───────────────────────────
 SIS_URL = os.getenv("SIS_URL", "https://sis.aasu.edu.kw/UI/StudentView/EarlySchedule.aspx")
-REGISTER_URL = "https://sis.aasu.edu.kw/UI/StudentViewAdmin/STD_CRS_REG_PLN.aspx"
 SIS_COOKIE = os.getenv("SIS_COOKIE", "")            # ASP.NET_SessionId value (or "ASP.NET_SessionId=...")
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 ADMIN_CHAT_ID = os.getenv("ADMIN_CHAT_ID", "")       # your own chat id
@@ -215,11 +214,10 @@ def notify_changes(old_state: dict, new_state: dict):
     opened = sum(1 for r, _, _ in changes if r == 0)
     header = (f"🔔 <b>{len(changes)} seat change{'s' if len(changes) > 1 else ''}</b>"
               + (f" · 🟢 {opened} opened" if opened else "") + f"\n🕒 {now_kw()}")
-    footer = f"\n\n👉 <a href=\"{REGISTER_URL}\">Register / Add / Drop</a>"
     with lock:
         chat_ids = list(subs.keys())
     for cid in chat_ids:
-        send_blocks(cid, header, [c[2] for c in changes], footer)
+        send_blocks(cid, header, [c[2] for c in changes])
         time.sleep(0.05)  # stay under Telegram rate limits
 
 
