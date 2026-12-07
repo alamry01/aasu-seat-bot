@@ -1,304 +1,376 @@
 """
-AASU Seat Monitor Bot — Multi-subscriber edition
-Anyone who sends /start to the bot gets alerts.
-Subscribers are saved to subscribers.txt so they survive restarts.
+AASU SIS Seat Monitor Bot
+-------------------------
+Polls https://sis.aasu.edu.kw/UI/StudentView/EarlySchedule.aspx every few
+seconds with the ADMIN's session cookie, reads the "Available Seats" column,
+and messages every subscriber whenever any section's seats change.
+Subscribers never log in; they just press Start.
+
+Telegram commands
+  /start                 subscribe to all seat-change alerts
+  /seats CCS230          current seats for a course
+  /open                  every section with seats right now
+  /stop                  unsubscribe
+Admin only (ADMIN_CHAT_ID)
+  /cookie <value>        swap in a fresh ASP.NET_SessionId without redeploying
+  /status                bot health
 """
 
-import os
-import time
+import html
+import json
 import logging
+import os
+import re
 import threading
+import time
+from datetime import datetime, timedelta, timezone
+
 import requests
-from datetime import datetime
+from bs4 import BeautifulSoup
 
-# ─────────────────────────────────────────────────────────────────────────────
-#  CONFIGURATION
-# ─────────────────────────────────────────────────────────────────────────────
-STUDENT_ID      = os.getenv("STUDENT_ID",      "LcQiM3fWceKCsh2riyU9yw%3D%3D")
-SEM_GROUP_ID    = os.getenv("SEM_GROUP_ID",     "xQoPor21LdLgE9Por21LddJxaVD8zXBMvg%3D%3D")
-CURR_PLAN_ID    = os.getenv("CURR_PLAN_ID",     "WuUXPcrgIO8N1nBpxrz2sg%3D%3D")
-AASU_TOKEN      = os.getenv("AASU_TOKEN",       "PASTE_YOUR_TOKEN_HERE")
-SEMESTER_ID     = os.getenv("SEMESTER_ID",      "420")
-INSTITUTION     = os.getenv("INSTITUTION",      "1")
-TELEGRAM_TOKEN  = os.getenv("TELEGRAM_BOT_TOKEN", "")
-POLL_INTERVAL   = int(os.getenv("POLL_INTERVAL", "10"))
-OWNER_CHAT_ID   = os.getenv("TELEGRAM_CHAT_ID", "")   # always gets alerts even without /start
+# ─────────────────────────── config ───────────────────────────
+SIS_URL = os.getenv("SIS_URL", "https://sis.aasu.edu.kw/UI/StudentView/EarlySchedule.aspx")
+REGISTER_URL = "https://sis.aasu.edu.kw/UI/StudentViewAdmin/STD_CRS_REG_PLN.aspx"
+SIS_COOKIE = os.getenv("SIS_COOKIE", "")            # ASP.NET_SessionId value (or "ASP.NET_SessionId=...")
+BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
+ADMIN_CHAT_ID = os.getenv("ADMIN_CHAT_ID", "")       # your own chat id
+POLL_INTERVAL = int(os.getenv("POLL_INTERVAL", "10"))
+EXPIRED_RETRY = int(os.getenv("EXPIRED_RETRY", "30"))
+DATA_DIR = os.getenv("DATA_DIR", "./data")
+SUBS_FILE = os.path.join(DATA_DIR, "subscribers.json")
+TABLE_ID = "ctl00_cntphmaster_grdEarlySchedule"
+KW = timezone(timedelta(hours=3))
 
-SUBSCRIBERS_FILE = "subscribers.txt"
+logging.basicConfig(level=logging.INFO, format="%(asctime)s  %(message)s", datefmt="%H:%M:%S")
+log = logging.getLogger("seatbot")
 
-# ─────────────────────────────────────────────────────────────────────────────
+lock = threading.Lock()
+state = {}             # key -> section dict
+subs = {}              # chat_id(str) -> {}
+health = {"last_ok": None, "expired": False, "polls": 0, "errors": 0}
 
-API_URL = (
-    f"https://aasubackend.creatrixcampus.com/api/v1/studentcsrschedules/"
-    f"getstudentschedule/id/{STUDENT_ID}/"
-    f"semgroupid/{SEM_GROUP_ID}/"
-    f"currplanid/{CURR_PLAN_ID}"
-)
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s  %(message)s",
-    datefmt="%H:%M:%S",
-)
-log = logging.getLogger(__name__)
+# ─────────────────────────── helpers ──────────────────────────
+def norm(s: str) -> str:
+    return re.sub(r"\s+", "", s or "").upper()
 
-# ─────────────────────────────────────────────────────────────────────────────
-#  SUBSCRIBER MANAGEMENT
-# ─────────────────────────────────────────────────────────────────────────────
-def load_subscribers() -> set:
-    subs = set()
-    if OWNER_CHAT_ID:
-        subs.add(OWNER_CHAT_ID)
+
+def now_kw() -> str:
+    return datetime.now(KW).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def cookie_header(value: str) -> str:
+    value = value.strip()
+    if value.lower().startswith("cookie:"):
+        value = value[7:].strip()
+    return value if "=" in value else f"ASP.NET_SessionId={value}"
+
+
+def load_subs():
+    global subs
     try:
-        with open(SUBSCRIBERS_FILE) as f:
-            for line in f:
-                line = line.strip()
-                if line:
-                    subs.add(line)
-    except FileNotFoundError:
-        pass
-    return subs
+        with open(SUBS_FILE) as f:
+            subs = json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        subs = {}
+    if ADMIN_CHAT_ID and ADMIN_CHAT_ID not in subs:
+        subs[ADMIN_CHAT_ID] = {}
+        save_subs()
 
 
-def save_subscriber(chat_id: str):
-    existing = load_subscribers()
-    if chat_id not in existing:
-        with open(SUBSCRIBERS_FILE, "a") as f:
-            f.write(chat_id + "\n")
-        log.info(f"New subscriber: {chat_id}  (total: {len(existing)+1})")
+def save_subs():
+    os.makedirs(DATA_DIR, exist_ok=True)
+    tmp = SUBS_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(subs, f, indent=2)
+    os.replace(tmp, SUBS_FILE)
 
 
-def remove_subscriber(chat_id: str):
-    subs = load_subscribers()
-    subs.discard(chat_id)
-    with open(SUBSCRIBERS_FILE, "w") as f:
-        for s in subs:
-            if s != OWNER_CHAT_ID:
-                f.write(s + "\n")
-    log.info(f"Unsubscribed: {chat_id}")
-
-# ─────────────────────────────────────────────────────────────────────────────
-#  TELEGRAM
-# ─────────────────────────────────────────────────────────────────────────────
-def send_to(chat_id: str, text: str):
+# ─────────────────────────── telegram ─────────────────────────
+def tg(method: str, **params):
+    if not BOT_TOKEN:
+        log.warning("TELEGRAM_BOT_TOKEN not set; skipping %s", method)
+        return None
     try:
-        r = requests.post(
-            f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage",
-            json={"chat_id": chat_id, "text": text, "parse_mode": "HTML"},
-            timeout=10,
-        )
-        if not r.ok:
-            log.error(f"Telegram error for {chat_id}: {r.text}")
+        r = requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/{method}", json=params, timeout=35)
+        return r.json()
     except Exception as e:
-        log.error(f"Telegram send failed for {chat_id}: {e}")
+        log.warning("Telegram %s failed: %s", method, e)
+        return None
 
 
-def broadcast(text: str):
-    subs = load_subscribers()
-    if not subs:
-        log.warning("No subscribers yet")
-        return
-    for chat_id in subs:
-        send_to(chat_id, text)
-    log.info(f"Broadcast sent to {len(subs)} subscriber(s)")
-
-# ─────────────────────────────────────────────────────────────────────────────
-#  TELEGRAM UPDATE LISTENER  (handles /start and /stop)
-# ─────────────────────────────────────────────────────────────────────────────
-last_update_id = 0
-
-def poll_telegram_updates():
-    global last_update_id
-    try:
-        r = requests.get(
-            f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/getUpdates",
-            params={"offset": last_update_id + 1, "timeout": 5},
-            timeout=10,
-        )
-        if not r.ok:
-            return
-        updates = r.json().get("result", [])
-        for update in updates:
-            last_update_id = update["update_id"]
-            msg = update.get("message", {})
-            chat_id = str(msg.get("chat", {}).get("id", ""))
-            text = msg.get("text", "").strip().lower()
-
-            if not chat_id:
-                continue
-
-            if text.startswith("/start"):
-                save_subscriber(chat_id)
-                subs = load_subscribers()
-                send_to(chat_id,
-                    "✅ <b>Subscribed!</b>\n\n"
-                    "You'll get an instant alert whenever a seat opens or closes "
-                    "in the AASU summer schedule.\n\n"
-                    f"👥 Total subscribers: {len(subs)}\n\n"
-                    "Send /stop to unsubscribe."
-                )
-            elif text.startswith("/stop"):
-                remove_subscriber(chat_id)
-                send_to(chat_id, "🔕 You've been unsubscribed. Send /start anytime to re-subscribe.")
-
-            elif text.startswith("/status"):
-                subs = load_subscribers()
-                send_to(chat_id, f"👥 <b>{len(subs)}</b> subscriber(s) currently active.")
-
-    except Exception as e:
-        log.error(f"Update poll error: {e}")
+def send(chat_id, text):
+    for i in range(0, len(text), 4000):  # Telegram limit is 4096
+        tg("sendMessage", chat_id=chat_id, text=text[i:i + 4000], parse_mode="HTML",
+           disable_web_page_preview=True)
 
 
-def telegram_listener():
-    """Runs in background thread, polls for /start and /stop every 3s."""
-    log.info("Telegram listener started")
-    while True:
-        poll_telegram_updates()
-        time.sleep(3)
+def send_admin(text):
+    if ADMIN_CHAT_ID:
+        send(ADMIN_CHAT_ID, text)
 
-# ─────────────────────────────────────────────────────────────────────────────
-#  AASU API
-# ─────────────────────────────────────────────────────────────────────────────
-def aasu_headers() -> dict:
-    return {
-        "Accept":          "application/json, text/plain, */*",
-        "token":           AASU_TOKEN,
-        "Semester":        SEMESTER_ID,
-        "Institution":     INSTITUTION,
-        "Origin":          "https://aasu.creatrixcampus.com",
-        "Referer":         "https://aasu.creatrixcampus.com/",
-        "User-Agent":      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                           "AppleWebKit/537.36 (KHTML, like Gecko) "
-                           "Chrome/148.0.0.0 Safari/537.36",
-        "Accept-Language": "en-US,en;q=0.9,ar;q=0.8",
+
+# ─────────────────────────── scraping ─────────────────────────
+class SessionExpired(Exception):
+    pass
+
+
+def parse_schedule(page: str) -> dict:
+    """Parse the EarlySchedule grid. Rows with 11 cells start a section;
+    rows with 2 cells are extra meeting days (rowspan continuation)."""
+    soup = BeautifulSoup(page, "html.parser")
+    table = soup.find("table", id=TABLE_ID)
+    if table is None:
+        raise SessionExpired("schedule table not found (session expired or page changed)")
+
+    sections, last = {}, None
+    for tr in table.find_all("tr"):
+        tds = tr.find_all("td", recursive=False)
+        cells = [re.sub(r"\s+", " ", td.get_text(" ", strip=True)).strip() for td in tds]
+        if len(cells) == 11:
+            code, name, credits, sec, method, day, tm, staff, hall, seats, wait = cells
+            key = f"{norm(code)}-{norm(sec)}"
+            last = {
+                "key": key, "code": norm(code), "section": norm(sec), "name": name,
+                "method": method, "meetings": [f"{day[:3]} {tm}"], "staff": staff or "TBA",
+                "hall": hall, "seats": int(seats) if seats.isdigit() else 0,
+                "wait": int(wait) if wait.isdigit() else 0,
+            }
+            sections[key] = last
+        elif len(cells) == 2 and last is not None:
+            last["meetings"].append(f"{cells[0][:3]} {cells[1]}")
+    return sections
+
+
+def fetch() -> dict:
+    with lock:
+        cookie = SIS_COOKIE
+    if not cookie:
+        raise SessionExpired("SIS_COOKIE is empty")
+    headers = {
+        "Cookie": cookie_header(cookie),
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+                      "(KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml",
+        "Referer": "https://sis.aasu.edu.kw/UI/StudentView/Home.aspx",
+        "Accept-Language": "en-US,en;q=0.9",
     }
+    r = requests.get(SIS_URL, headers=headers, timeout=20)
+    if "EarlySchedule" not in r.url:
+        raise SessionExpired(f"redirected to {r.url}")
+    r.raise_for_status()
+    return parse_schedule(r.text)
 
 
-def fetch_schedule() -> list:
-    try:
-        r = requests.get(API_URL, headers=aasu_headers(), timeout=15)
-        r.raise_for_status()
-        data = r.json()
-    except requests.RequestException as e:
-        log.error(f"Request failed: {e}")
-        return []
-    except ValueError:
-        log.error("Invalid JSON in response")
-        return []
-    courses = []
-    _walk(data, courses)
-    return courses
+# ─────────────────────────── formatting ───────────────────────
+def describe(s: dict) -> str:
+    return (f"<b>{s['code']}-{s['section']}</b> {html.escape(s['name'])}\n"
+            f"   💺 {s['seats']} seats · ⏳ {s['wait']} wait · {s['method']}\n"
+            f"   🕐 {html.escape(' / '.join(s['meetings']))}\n"
+            f"   👨‍🏫 {html.escape(s['staff'])} · 🏫 {html.escape(s['hall'])}")
 
 
-def _walk(node, out: list):
-    if isinstance(node, dict):
-        if "course_section_name" in node and "capacity" in node:
-            out.append(node)
-        else:
-            for v in node.values():
-                _walk(v, out)
-    elif isinstance(node, list):
-        for item in node:
-            _walk(item, out)
+# ─────────────────────────── poll loop ────────────────────────
+def change_line(s: dict, old) -> str:
+    new = s["seats"]
+    if old is None:
+        icon, delta = "🆕", f"new section · <b>{new}</b> seats"
+    elif old == 0 and new > 0:
+        icon, delta = "🟢", f"{old} → <b>{new}</b>  OPEN"
+    elif new == 0:
+        icon, delta = "🔴", f"{old} → <b>0</b>  full"
+    elif new > old:
+        icon, delta = "📈", f"{old} → <b>{new}</b>"
+    else:
+        icon, delta = "📉", f"{old} → <b>{new}</b>"
+    return (f"{icon} <b>{s['code']}-{s['section']}</b> {html.escape(s['name'])}\n"
+            f"     💺 {delta}\n"
+            f"     🕐 {html.escape(' / '.join(s['meetings']))} · {html.escape(s['staff'])}")
 
 
-def section_key(c: dict) -> str:
-    return str(c.get("course_section_id", c.get("course_section_name", "")))
+def send_blocks(chat_id, header: str, blocks: list, footer: str = ""):
+    """Send blocks in as few messages as possible without splitting a block."""
+    msg = header
+    for b in blocks:
+        if len(msg) + len(b) + len(footer) > 3800:
+            send(chat_id, msg)
+            msg = ""
+        msg += ("\n\n" if msg else "") + b
+    send(chat_id, msg + footer)
 
 
-def capacity_of(c: dict) -> int:
-    val = c.get("capacity")
-    try:
-        return int(val) if val is not None else -1
-    except (TypeError, ValueError):
-        return -1
+def notify_changes(old_state: dict, new_state: dict):
+    changes = []
+    for key, s in new_state.items():
+        prev = old_state.get(key)
+        if prev is None or prev["seats"] != s["seats"]:
+            old = None if prev is None else prev["seats"]
+            log.info("CHANGE %s  %s -> %s", key, old, s["seats"])
+            # openings first, then everything else
+            rank = 0 if (old == 0 and s["seats"] > 0) or old is None else 1
+            changes.append((rank, key, change_line(s, old)))
+    if not changes:
+        return
+    changes.sort()
+    opened = sum(1 for r, _, _ in changes if r == 0)
+    header = (f"🔔 <b>{len(changes)} seat change{'s' if len(changes) > 1 else ''}</b>"
+              + (f" · 🟢 {opened} opened" if opened else "") + f"\n🕒 {now_kw()}")
+    footer = f"\n\n👉 <a href=\"{REGISTER_URL}\">Register / Add / Drop</a>"
+    with lock:
+        chat_ids = list(subs.keys())
+    for cid in chat_ids:
+        send_blocks(cid, header, [c[2] for c in changes], footer)
+        time.sleep(0.05)  # stay under Telegram rate limits
 
 
-def build_alert(c: dict, old_cap: int, new_cap: int) -> str:
-    direction = "📈 OPENED" if new_cap > old_cap else "📉 DECREASED"
-    return (
-        f"🔔 <b>Seat change!</b>\n\n"
-        f"📘 Course:     <b>{c.get('course_section_name','?')}</b>\n"
-        f"👨‍🏫 Instructor: <b>{c.get('faculty','?')}</b>\n"
-        f"💺 Capacity:   <b>{old_cap} → {new_cap}</b>  {direction}\n"
-        f"🕐 {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
-        f"👉 https://aasu.creatrixcampus.com/"
-    )
-
-# ─────────────────────────────────────────────────────────────────────────────
-#  MAIN
-# ─────────────────────────────────────────────────────────────────────────────
-def main():
-    log.info("━" * 50)
-    log.info("AASU Seat Monitor started (multi-subscriber)")
-    log.info(f"Polling every {POLL_INTERVAL}s")
-    log.info("━" * 50)
-
-    # Start Telegram listener in background
-    t = threading.Thread(target=telegram_listener, daemon=True)
-    t.start()
-
-    last_state: dict[str, int] = {}
-    first_run = True
-
+def poll_loop():
+    global state
+    first = True
     while True:
-        courses = fetch_schedule()
-
-        if not courses:
-            log.warning("No courses returned — check your token or IDs")
+        try:
+            new_state = fetch()
+            health["polls"] += 1
+            health["last_ok"] = now_kw()
+            if health["expired"]:
+                health["expired"] = False
+                send_admin("✅ SIS session works again — monitoring resumed.")
+            if first:
+                log.info("Snapshot: %d sections", len(new_state))
+                full = sum(1 for s in new_state.values() if s["seats"] == 0)
+                send_admin(f"✅ <b>AASU Seat Monitor is live</b>\n👀 {len(new_state)} sections "
+                           f"({full} full) · checking every {POLL_INTERVAL}s\n"
+                           f"👥 {len(subs)} subscriber(s)")
+                first = False
+            else:
+                notify_changes(state, new_state)
+            with lock:
+                state = new_state
+            if health["polls"] % 6 == 0:
+                log.info("heartbeat: poll #%d ok, %d sections", health["polls"], len(new_state))
             time.sleep(POLL_INTERVAL)
-            continue
 
-        if first_run:
-            open_seats = []
-            for c in courses:
-                cap = capacity_of(c)
-                last_state[section_key(c)] = cap
-                log.info(
-                    f"  Tracking  {c.get('course_section_name','?'):20s}  "
-                    f"cap={cap}  instructor={c.get('faculty','?')}"
-                )
-                if cap > 0:
-                    open_seats.append(c)
+        except SessionExpired as e:
+            log.warning("Session problem: %s", e)
+            if not health["expired"]:
+                health["expired"] = True
+                send_admin("⚠️ <b>SIS session expired</b>\n\nLog in to sis.aasu.edu.kw, copy the "
+                           "<code>ASP.NET_SessionId</code> cookie, and send:\n<code>/cookie YOUR_VALUE</code>")
+            time.sleep(EXPIRED_RETRY)
+        except Exception as e:
+            health["errors"] += 1
+            log.warning("Poll error: %s", e)
+            time.sleep(min(60, POLL_INTERVAL * 2))
 
-            total = len(last_state)
-            log.info(f"Tracking {total} sections. Watching for changes...")
 
-            open_lines = ""
-            if open_seats:
-                open_lines = "\n\n⚠️ <b>Already open right now:</b>\n"
-                for c in open_seats:
-                    open_lines += (
-                        f"  • <b>{c.get('course_section_name','?')}</b> "
-                        f"— {capacity_of(c)} seat(s) "
-                        f"({c.get('faculty','?')})\n"
-                    )
-                open_lines += "\n👉 https://aasu.creatrixcampus.com/"
+# ─────────────────────────── commands ─────────────────────────
+HELP = ("🎓 <b>AASU Seat Monitor</b>\n\n"
+        "✅ You're subscribed. You'll get a message every time seats change in any section.\n\n"
+        "/seats CCS230 — current seats for a course\n"
+        "/open — every section with seats right now\n"
+        "/stop — unsubscribe")
 
-            broadcast(
-                f"✅ <b>AASU Seat Monitor is live!</b>\n\n"
-                f"👀 Watching <b>{total} sections</b> every {POLL_INTERVAL}s\n"
-                f"🔔 You'll be notified instantly on any seat change."
-                f"{open_lines}"
-            )
-            first_run = False
+ITEM_RE = re.compile(r"([A-Za-z]{2,4})\s*(\d{3})(?:\s*[-\s]\s*(\d{2}[A-Za-z]?)(?![\d]))?")
 
+
+def parse_items(text: str) -> list:
+    """'ccs 230-01a, SWE341' -> ['CCS230-01A', 'SWE341']"""
+    out = []
+    for code, num, sec in ITEM_RE.findall(text):
+        item = f"{code.upper()}{num}" + (f"-{sec.upper()}" if sec else "")
+        if item not in out:
+            out.append(item)
+    return out
+
+
+def handle(chat_id: str, text: str):
+    parts = text.strip().split()
+    if not parts:
+        return
+    cmd = parts[0].split("@")[0].lower()
+
+    if cmd == "/start":
+        with lock:
+            new = chat_id not in subs
+            subs.setdefault(chat_id, {})
+            save_subs()
+        send(chat_id, HELP)
+        if new and chat_id != ADMIN_CHAT_ID:
+            send_admin(f"👤 New subscriber · total {len(subs)}")
+
+    elif cmd == "/stop":
+        with lock:
+            subs.pop(chat_id, None)
+            save_subs()
+        send(chat_id, "👋 Unsubscribed. Send /start any time.")
+
+    elif cmd == "/seats":
+        items = parse_items(" ".join(parts[1:]))
+        if not items:
+            return send(chat_id, "Usage: <code>/seats CCS230</code>")
+        with lock:
+            snap = dict(state)
+        hits = [s for a in items for s in snap.values()
+                if (a == s["key"] if "-" in a else a == s["code"])]
+        if hits:
+            send_blocks(chat_id, "", [describe(s) for s in hits])
         else:
-            for c in courses:
-                key     = section_key(c)
-                new_cap = capacity_of(c)
-                old_cap = last_state.get(key, -1)
+            send(chat_id, "Nothing found for that course.")
 
-                if old_cap == -1:
-                    last_state[key] = new_cap
-                    continue
+    elif cmd == "/open":
+        with lock:
+            snap = dict(state)
+        hits = sorted((s for s in snap.values() if s["seats"] > 0), key=lambda s: s["key"])
+        lines = [f"<b>{s['key']}</b> · {s['seats']}" for s in hits]
+        send_blocks(chat_id, f"🟢 <b>{len(hits)} sections with seats</b>", ["\n".join(lines[i:i+60]) for i in range(0, len(lines), 60)])
 
-                if new_cap != old_cap:
-                    log.info(f"CHANGE  {c.get('course_section_name','?')}  {old_cap} → {new_cap}")
-                    broadcast(build_alert(c, old_cap, new_cap))
-                    last_state[key] = new_cap
+    elif cmd == "/cookie":
+        if chat_id != ADMIN_CHAT_ID:
+            return send(chat_id, "Admin only.")
+        raw = " ".join(parts[1:]).strip()
+        if not raw:
+            return send(chat_id, "Usage: <code>/cookie ASP.NET_SessionId_value</code>")
+        global SIS_COOKIE
+        with lock:
+            SIS_COOKIE = raw
+        send(chat_id, "🍪 Cookie updated — checking on the next poll.")
 
-        time.sleep(POLL_INTERVAL)
+    elif cmd == "/status":
+        if chat_id != ADMIN_CHAT_ID:
+            return send(chat_id, HELP)
+        with lock:
+            n_subs, n_sec = len(subs), len(state)
+        send(chat_id, f"🩺 <b>Status</b>\nLast OK poll: {health['last_ok']}\n"
+                      f"Session expired: {health['expired']}\nPolls: {health['polls']} · "
+                      f"errors: {health['errors']}\nSections: {n_sec} · subscribers: {n_subs}")
+    else:
+        send(chat_id, HELP)
+
+
+def telegram_loop():
+    offset = None
+    while True:
+        res = tg("getUpdates", timeout=30, offset=offset, allowed_updates=["message"])
+        if not res or not res.get("ok"):
+            time.sleep(5)
+            continue
+        for upd in res["result"]:
+            offset = upd["update_id"] + 1
+            msg = upd.get("message") or {}
+            if "text" in msg:
+                try:
+                    handle(str(msg["chat"]["id"]), msg["text"])
+                except Exception as e:
+                    log.warning("command error: %s", e)
+
+
+# ─────────────────────────── main ─────────────────────────────
+def main():
+    if not BOT_TOKEN:
+        raise SystemExit("Set TELEGRAM_BOT_TOKEN")
+    load_subs()
+    log.info("Starting. Admin=%s, subscribers=%d, interval=%ss", ADMIN_CHAT_ID, len(subs), POLL_INTERVAL)
+    threading.Thread(target=telegram_loop, daemon=True).start()
+    poll_loop()
 
 
 if __name__ == "__main__":
